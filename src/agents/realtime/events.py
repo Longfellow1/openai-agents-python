@@ -78,7 +78,7 @@ class RealtimeToolStart:
     type: Literal["tool_start"] = "tool_start"
 
     call_id: str | None = None
-    """The tool call identifier associated with this invocation, if available."""
+    """Tool call identifier from the model event, for correlating concurrent streams."""
 
 
 @dataclass
@@ -103,12 +103,16 @@ class RealtimeToolEnd:
     type: Literal["tool_end"] = "tool_end"
 
     call_id: str | None = None
-    """The tool call identifier associated with this invocation, if available."""
+    """Tool call identifier from the model event, for correlating concurrent streams."""
 
 
 @dataclass(frozen=True)
 class RealtimeUnsettledToolCall:
-    """Snapshot of a started Realtime tool invocation whose output has not committed."""
+    """In-process snapshot of a started tool call whose output has not committed.
+
+    Inspecting ``RealtimeSession.unsettled_tool_calls`` remains valid after ``interrupt()`` or
+    ``close()`` within the same process, but it does not persist across process crashes.
+    """
 
     call_id: str
     """The tool call identifier."""
@@ -120,7 +124,11 @@ class RealtimeUnsettledToolCall:
     """The JSON arguments passed to the tool."""
 
     interrupted: bool = False
-    """Whether ``RealtimeSession.interrupt()`` ran while this invocation remained unsettled."""
+    """Whether ``RealtimeSession.interrupt()`` ran while this call remained unsettled.
+
+    This flag reflects local session state only; it does not confirm whether any external
+    operation triggered by the tool cancelled, succeeded, or failed.
+    """
 
 
 @dataclass

@@ -11,6 +11,7 @@ from agents import function_tool
 from agents.realtime import (
     RealtimeAgent,
     RealtimeSession,
+    RealtimeSessionEvent,
     RealtimeToolEnd,
     RealtimeToolStart,
     RealtimeUnsettledToolCall,
@@ -56,6 +57,14 @@ async def test_realtime_interrupt_ordering_matrix(
         None,
         run_config={"async_tool_calls": async_tool_calls},
     ) as session:
+        streamed_events: list[RealtimeSessionEvent] = []
+
+        async def collect_events() -> None:
+            async for session_event in session:
+                streamed_events.append(session_event)
+
+        consumer = asyncio.create_task(collect_events())
+        await asyncio.sleep(0)
         on_event_task = asyncio.create_task(
             session.on_event(
                 RealtimeModelToolCallEvent(
@@ -104,12 +113,11 @@ async def test_realtime_interrupt_ordering_matrix(
 
         assert ledger == ["ORD-1"]
         assert session.unsettled_tool_calls == ()
+        await session.close()
+        await asyncio.wait_for(consumer, timeout=2)
 
-        emitted_events: list[object] = []
-        while not session._event_queue.empty():
-            emitted_events.append(session._event_queue.get_nowait())
-        tool_starts = [e for e in emitted_events if isinstance(e, RealtimeToolStart)]
-        tool_ends = [e for e in emitted_events if isinstance(e, RealtimeToolEnd)]
+        tool_starts = [e for e in streamed_events if isinstance(e, RealtimeToolStart)]
+        tool_ends = [e for e in streamed_events if isinstance(e, RealtimeToolEnd)]
         assert len(tool_starts) == 1
         assert tool_starts[0].call_id == "call_refund_1"
         assert len(tool_ends) == 1
@@ -218,30 +226,27 @@ async def test_realtime_close_before_tool_execution_starts_clears_unsettled_call
 
 @pytest.mark.asyncio
 async def test_realtime_close_during_output_send_preserves_unsettled_call() -> None:
-    """Closing after execution before output commits keeps unsettled call intact."""
+    """Closing while sending tool output keeps the unsettled call intact."""
     executed: list[str] = []
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
 
     @function_tool
     async def issue_refund(order_id: str) -> str:
         executed.append(order_id)
         return "refunded"
 
-    class ClosingBeforeOutputModel(ScriptedRealtimeModel):
-        def __init__(self, session_ref: dict[str, RealtimeSession]) -> None:
-            super().__init__(strict=False)
-            self._session_ref = session_ref
-
+    class PausedOutputSendModel(ScriptedRealtimeModel):
         async def send_event(self, event: object) -> None:
             if isinstance(event, RealtimeModelSendToolOutput):
-                self._session_ref["session"]._closing = True
+                send_started.set()
+                await release_send.wait()
                 raise RuntimeError("transport closing")
             await super().send_event(event)  # type: ignore[arg-type]
 
-    session_ref: dict[str, RealtimeSession] = {}
     agent = RealtimeAgent(name="billing", instructions="Refund orders.", tools=[issue_refund])
-    model = ClosingBeforeOutputModel(session_ref)
-    session = RealtimeSession(model, agent, None, run_config={"async_tool_calls": False})
-    session_ref["session"] = session
+    model = PausedOutputSendModel(strict=False)
+    session = RealtimeSession(model, agent, None, run_config={"async_tool_calls": True})
 
     await session.__aenter__()
     await session.on_event(
@@ -251,8 +256,12 @@ async def test_realtime_close_during_output_send_preserves_unsettled_call() -> N
             arguments='{"order_id": "ORD-1"}',
         )
     )
-    session._closing = False
-    await session.__aexit__(None, None, None)
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+
+    close_task = asyncio.create_task(session.close())
+    await asyncio.sleep(0)
+    release_send.set()
+    await asyncio.wait_for(close_task, timeout=2)
 
     assert executed == ["ORD-1"]
     assert session.unsettled_tool_calls == (
@@ -261,6 +270,75 @@ async def test_realtime_close_during_output_send_preserves_unsettled_call() -> N
             tool_name="issue_refund",
             arguments='{"order_id": "ORD-1"}',
             interrupted=False,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_realtime_concurrent_calls_only_retain_unsettled_after_interrupt_and_close() -> None:
+    """Only in-flight calls without committed outputs remain after concurrent interruption."""
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+
+    @function_tool
+    async def fast_lookup(order_id: str) -> str:
+        return f"checked-{order_id}"
+
+    @function_tool
+    async def slow_refund(order_id: str) -> str:
+        slow_started.set()
+        await release_slow.wait()
+        return f"refunded-{order_id}"
+
+    agent = RealtimeAgent(
+        name="billing",
+        instructions="Look up and refund orders.",
+        tools=[fast_lookup, slow_refund],
+    )
+    model = ScriptedRealtimeModel(strict=False)
+    session = RealtimeSession(model, agent, None, run_config={"async_tool_calls": True})
+    streamed_events: list[RealtimeSessionEvent] = []
+    fast_ended = asyncio.Event()
+
+    async def collect_events() -> None:
+        async for session_event in session:
+            streamed_events.append(session_event)
+            if isinstance(session_event, RealtimeToolEnd) and session_event.call_id == "call_fast":
+                fast_ended.set()
+
+    await session.__aenter__()
+    consumer = asyncio.create_task(collect_events())
+    await asyncio.sleep(0)
+
+    await model.emit(
+        RealtimeModelToolCallEvent(
+            name="fast_lookup",
+            call_id="call_fast",
+            arguments='{"order_id": "ORD-1"}',
+        ),
+        RealtimeModelToolCallEvent(
+            name="slow_refund",
+            call_id="call_slow",
+            arguments='{"order_id": "ORD-2"}',
+        ),
+    )
+    await asyncio.wait_for(fast_ended.wait(), timeout=2)
+    await asyncio.wait_for(slow_started.wait(), timeout=2)
+    await session.interrupt()
+    await session.close()
+    release_slow.set()
+    await asyncio.wait_for(consumer, timeout=2)
+
+    started_ids = [e.call_id for e in streamed_events if isinstance(e, RealtimeToolStart)]
+    ended_ids = [e.call_id for e in streamed_events if isinstance(e, RealtimeToolEnd)]
+    assert set(started_ids) == {"call_fast", "call_slow"}
+    assert ended_ids == ["call_fast"]
+    assert session.unsettled_tool_calls == (
+        RealtimeUnsettledToolCall(
+            call_id="call_slow",
+            tool_name="slow_refund",
+            arguments='{"order_id": "ORD-2"}',
+            interrupted=True,
         ),
     )
 

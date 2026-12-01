@@ -280,7 +280,11 @@ class RealtimeSession(RealtimeModelListener):
 
     @property
     def unsettled_tool_calls(self) -> tuple[RealtimeUnsettledToolCall, ...]:
-        """Return snapshots of started tool calls whose outputs have not yet committed."""
+        """Return in-process snapshots of started calls whose outputs have not committed.
+
+        Entries remain readable after ``interrupt()`` and ``close()`` so applications can check
+        external operation IDs before retrying, but are not persisted across process restarts.
+        """
         return tuple(self._unsettled_tool_calls.values())
 
     @property
