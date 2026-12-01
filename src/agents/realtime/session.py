@@ -983,7 +983,7 @@ class RealtimeSession(RealtimeModelListener):
         *,
         tool: FunctionTool,
         agent: RealtimeAgent,
-    ) -> None:
+    ) -> bool:
         """Send a rejection response back to the model and emit an end event."""
         approval_item = self._build_tool_approval_item(tool, event, agent)
         rejection_message = await self._resolve_approval_rejection_message(
@@ -992,7 +992,7 @@ class RealtimeSession(RealtimeModelListener):
             tool_call=approval_item.raw_item,
             approval_item=approval_item,
         )
-        await self._send_tool_output_completion(
+        return await self._send_tool_output_completion(
             _PendingToolOutput(
                 tool_call=event,
                 output=rejection_message,
@@ -1008,9 +1008,9 @@ class RealtimeSession(RealtimeModelListener):
             )
         )
 
-    async def _send_tool_output_completion(self, pending_output: _PendingToolOutput) -> None:
+    async def _send_tool_output_completion(self, pending_output: _PendingToolOutput) -> bool:
         if self._closing or self._closed:
-            return
+            return False
 
         call_id = pending_output.tool_call.call_id
         self._pending_tool_outputs[call_id] = pending_output
@@ -1019,17 +1019,18 @@ class RealtimeSession(RealtimeModelListener):
         except Exception as exc:
             if self._closing or self._closed:
                 self._pending_tool_outputs.pop(call_id, None)
-                return
+                return False
             raise _PendingToolOutputSendError(call_id, exc) from exc
         if not output_sent:
             self._pending_tool_outputs.pop(call_id, None)
-            return
+            return False
         self._context_wrapper._mark_tool_call_completed(
             {"type": "function_call_output", "call_id": call_id},
         )
         self._pending_tool_outputs.pop(call_id, None)
         if pending_output.tool_end_event is not None:
             self._put_event_nowait(pending_output.tool_end_event)
+        return True
 
     async def _send_pending_tool_output(self, pending_output: _PendingToolOutput) -> bool:
         if self._closing or self._closed:
@@ -1294,8 +1295,7 @@ class RealtimeSession(RealtimeModelListener):
         tool_context: ToolContext[Any] | None = None
         try:
             if pending_output is not None:
-                await self._send_tool_output_completion(pending_output)
-                mark_completed = True
+                mark_completed = await self._send_tool_output_completion(pending_output)
                 return
 
             snapshot = await self._resolve_dispatch_snapshot(agent, dispatch_snapshot)
@@ -1335,12 +1335,12 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
                 if isinstance(approval_status, _PendingToolOutput):
-                    await self._send_tool_output_completion(approval_status)
-                    mark_completed = True
+                    mark_completed = await self._send_tool_output_completion(approval_status)
                     return
                 if approval_status is False:
-                    await self._send_tool_rejection(event, tool=func_tool, agent=agent)
-                    mark_completed = True
+                    mark_completed = await self._send_tool_rejection(
+                        event, tool=func_tool, agent=agent
+                    )
                     return
                 if approval_status is None:
                     return
@@ -1357,7 +1357,7 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
                 if rejected_message is not None:
-                    await self._send_tool_output_completion(
+                    mark_completed = await self._send_tool_output_completion(
                         self._build_realtime_tool_output(
                             tool=func_tool,
                             tool_call=event,
@@ -1365,7 +1365,6 @@ class RealtimeSession(RealtimeModelListener):
                             output=rejected_message,
                         )
                     )
-                    mark_completed = True
                     return
 
                 # Track dispatch before tool execution so interrupt/close keeps an op-ID handle.
@@ -1384,6 +1383,7 @@ class RealtimeSession(RealtimeModelListener):
                     )
                 )
                 if self._closing or self._closed:
+                    self._unsettled_tool_calls.pop(event.call_id, None)
                     return
 
                 result = await invoke_function_tool(
@@ -1403,7 +1403,7 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
 
-                await self._send_tool_output_completion(
+                mark_completed = await self._send_tool_output_completion(
                     _PendingToolOutput(
                         tool_call=event,
                         output=_serialize_tool_output(result),
@@ -1418,7 +1418,6 @@ class RealtimeSession(RealtimeModelListener):
                         ),
                     )
                 )
-                mark_completed = True
             elif event.name in handoff_map:
                 handoff = handoff_map[event.name]
                 self._bind_resolved_tool_invocation(

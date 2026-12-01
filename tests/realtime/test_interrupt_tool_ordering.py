@@ -179,3 +179,133 @@ async def test_realtime_unsettled_calls_survive_interrupt_and_close_for_reconcil
     reconciled_op_id = f"op-{unsettled.call_id}"
     assert service_ops.get(reconciled_op_id) == "committed"
     assert executions == ["ORD-1"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_close_before_tool_execution_starts_clears_unsettled_call() -> None:
+    """Closing before invoke_function_tool starts must not retain a phantom unsettled call."""
+    executed: list[str] = []
+
+    @function_tool
+    async def issue_refund(order_id: str) -> str:
+        executed.append(order_id)
+        return "ok"
+
+    agent = RealtimeAgent(name="billing", instructions="Refund orders.", tools=[issue_refund])
+    model = ScriptedRealtimeModel(strict=False)
+    session = RealtimeSession(model, agent, None, run_config={"async_tool_calls": False})
+
+    async def closing_put_event(event: object) -> bool:
+        if isinstance(event, RealtimeToolStart):
+            session._closing = True
+        return True
+
+    session._put_event = closing_put_event  # type: ignore[method-assign]
+    await session.__aenter__()
+    await session.on_event(
+        RealtimeModelToolCallEvent(
+            name="issue_refund",
+            call_id="call_pre_exec_close",
+            arguments='{"order_id": "ORD-1"}',
+        )
+    )
+    session._closing = False
+    await session.__aexit__(None, None, None)
+
+    assert executed == []
+    assert session.unsettled_tool_calls == ()
+
+
+@pytest.mark.asyncio
+async def test_realtime_close_during_output_send_preserves_unsettled_call() -> None:
+    """Closing after execution before output commits keeps unsettled call intact."""
+    executed: list[str] = []
+
+    @function_tool
+    async def issue_refund(order_id: str) -> str:
+        executed.append(order_id)
+        return "refunded"
+
+    class ClosingBeforeOutputModel(ScriptedRealtimeModel):
+        def __init__(self, session_ref: dict[str, RealtimeSession]) -> None:
+            super().__init__(strict=False)
+            self._session_ref = session_ref
+
+        async def send_event(self, event: object) -> None:
+            if isinstance(event, RealtimeModelSendToolOutput):
+                self._session_ref["session"]._closing = True
+                raise RuntimeError("transport closing")
+            await super().send_event(event)  # type: ignore[arg-type]
+
+    session_ref: dict[str, RealtimeSession] = {}
+    agent = RealtimeAgent(name="billing", instructions="Refund orders.", tools=[issue_refund])
+    model = ClosingBeforeOutputModel(session_ref)
+    session = RealtimeSession(model, agent, None, run_config={"async_tool_calls": False})
+    session_ref["session"] = session
+
+    await session.__aenter__()
+    await session.on_event(
+        RealtimeModelToolCallEvent(
+            name="issue_refund",
+            call_id="call_close_on_send",
+            arguments='{"order_id": "ORD-1"}',
+        )
+    )
+    session._closing = False
+    await session.__aexit__(None, None, None)
+
+    assert executed == ["ORD-1"]
+    assert session.unsettled_tool_calls == (
+        RealtimeUnsettledToolCall(
+            call_id="call_close_on_send",
+            tool_name="issue_refund",
+            arguments='{"order_id": "ORD-1"}',
+            interrupted=False,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_realtime_tool_send_failure_keeps_unsettled_until_retry_succeeds() -> None:
+    """Transient output send failures keep unsettled entry until replay commits it."""
+
+    @function_tool
+    async def issue_refund(order_id: str) -> str:
+        return f"refunded-{order_id}"
+
+    class FailFirstToolSendModel(ScriptedRealtimeModel):
+        def __init__(self) -> None:
+            super().__init__(strict=False)
+            self.fail_next = True
+
+        async def send_event(self, event: object) -> None:
+            if isinstance(event, RealtimeModelSendToolOutput) and self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient send error")
+            await super().send_event(event)  # type: ignore[arg-type]
+
+    agent = RealtimeAgent(name="billing", instructions="Refund orders.", tools=[issue_refund])
+    model = FailFirstToolSendModel()
+    call_event = RealtimeModelToolCallEvent(
+        name="issue_refund",
+        call_id="call_retry_send",
+        arguments='{"order_id": "ORD-1"}',
+    )
+
+    async with RealtimeSession(
+        model, agent, None, run_config={"async_tool_calls": True}
+    ) as session:
+        await session.on_event(call_event)
+        await asyncio.gather(*list(session._tool_call_tasks), return_exceptions=True)
+        assert session.unsettled_tool_calls == (
+            RealtimeUnsettledToolCall(
+                call_id="call_retry_send",
+                tool_name="issue_refund",
+                arguments='{"order_id": "ORD-1"}',
+                interrupted=False,
+            ),
+        )
+
+        await session.on_event(call_event)
+        await asyncio.gather(*list(session._tool_call_tasks))
+        assert session.unsettled_tool_calls == ()
