@@ -69,6 +69,7 @@ from .events import (
     RealtimeToolApprovalRequired,
     RealtimeToolEnd,
     RealtimeToolStart,
+    RealtimeUnsettledToolCall,
 )
 from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
 from .items import (
@@ -254,6 +255,7 @@ class RealtimeSession(RealtimeModelListener):
             tuple[FunctionToolLookupKey | None, str | None],
         ] = {}
         self._active_tool_invocations: dict[str, tuple[str, str, str]] = {}
+        self._unsettled_tool_calls: dict[str, RealtimeUnsettledToolCall] = {}
         self._pending_tool_outputs: dict[str, _PendingToolOutput] = {}
         self._current_dispatch_snapshot: _RealtimeDispatchSnapshot | None = None
 
@@ -275,6 +277,11 @@ class RealtimeSession(RealtimeModelListener):
         self._responses_awaiting_guardrail_cleanup: set[str] = set()
         self._tool_call_tasks: set[asyncio.Task[Any]] = set()
         self._async_tool_calls: bool = bool(self._run_config.get("async_tool_calls", True))
+
+    @property
+    def unsettled_tool_calls(self) -> tuple[RealtimeUnsettledToolCall, ...]:
+        """Return snapshots of started tool calls whose outputs have not yet committed."""
+        return tuple(self._unsettled_tool_calls.values())
 
     @property
     def model(self) -> RealtimeModel:
@@ -460,6 +467,12 @@ class RealtimeSession(RealtimeModelListener):
 
     async def interrupt(self) -> None:
         """Interrupt model generation and audio playback without cancelling running tools."""
+        for call_id, entry in list(self._unsettled_tool_calls.items()):
+            if not entry.interrupted:
+                self._unsettled_tool_calls[call_id] = dataclasses.replace(
+                    entry,
+                    interrupted=True,
+                )
         await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
 
     async def update_agent(self, agent: RealtimeAgent) -> None:
@@ -960,6 +973,7 @@ class RealtimeSession(RealtimeModelListener):
                 output=output,
                 agent=agent,
                 arguments=tool_call.arguments,
+                call_id=tool_call.call_id,
             ),
         )
 
@@ -989,6 +1003,7 @@ class RealtimeSession(RealtimeModelListener):
                     output=rejection_message,
                     agent=agent,
                     arguments=event.arguments,
+                    call_id=event.call_id,
                 ),
             )
         )
@@ -1353,12 +1368,19 @@ class RealtimeSession(RealtimeModelListener):
                     mark_completed = True
                     return
 
+                # Track dispatch before tool execution so interrupt/close keeps an op-ID handle.
+                self._unsettled_tool_calls[event.call_id] = RealtimeUnsettledToolCall(
+                    call_id=event.call_id,
+                    tool_name=event.name,
+                    arguments=event.arguments,
+                )
                 await self._put_event(
                     RealtimeToolStart(
                         info=self._event_info,
                         tool=func_tool,
                         agent=agent,
                         arguments=event.arguments,
+                        call_id=event.call_id,
                     )
                 )
                 if self._closing or self._closed:
@@ -1392,6 +1414,7 @@ class RealtimeSession(RealtimeModelListener):
                             output=result,
                             agent=agent,
                             arguments=event.arguments,
+                            call_id=event.call_id,
                         ),
                     )
                 )
@@ -1589,6 +1612,8 @@ class RealtimeSession(RealtimeModelListener):
 
     def _finish_tool_call(self, call_id: str, *, mark_completed: bool) -> None:
         self._active_tool_invocations.pop(call_id, None)
+        if mark_completed:
+            self._unsettled_tool_calls.pop(call_id, None)
 
     @classmethod
     def _get_new_history(

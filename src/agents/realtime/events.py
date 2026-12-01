@@ -77,6 +77,9 @@ class RealtimeToolStart:
 
     type: Literal["tool_start"] = "tool_start"
 
+    call_id: str | None = None
+    """The tool call identifier associated with this invocation, if available."""
+
 
 @dataclass
 class RealtimeToolEnd:
@@ -98,6 +101,26 @@ class RealtimeToolEnd:
     """Common info for all events, such as the context."""
 
     type: Literal["tool_end"] = "tool_end"
+
+    call_id: str | None = None
+    """The tool call identifier associated with this invocation, if available."""
+
+
+@dataclass(frozen=True)
+class RealtimeUnsettledToolCall:
+    """Snapshot of a started Realtime tool invocation whose output has not committed."""
+
+    call_id: str
+    """The tool call identifier."""
+
+    tool_name: str
+    """The name of the invoked tool."""
+
+    arguments: str
+    """The JSON arguments passed to the tool."""
+
+    interrupted: bool = False
+    """Whether ``RealtimeSession.interrupt()`` ran while this invocation remained unsettled."""
 
 
 @dataclass
