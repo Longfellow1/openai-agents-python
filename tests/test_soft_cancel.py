@@ -794,9 +794,13 @@ async def test_single_inflight_tool_cancel_and_timeout_persists_when_enabled(
             if result.run_loop_task is not None:
                 await asyncio.gather(result.run_loop_task, return_exceptions=True)
         else:
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.05):
-                    await Runner.run(agent, "Refund ORD-1", session=session, run_config=run_config)
+            run_task = asyncio.create_task(
+                Runner.run(agent, "Refund ORD-1", session=session, run_config=run_config)
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.sleep(0)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(run_task, timeout=0.05)
 
         assert ledger == ["ORD-1"]
         saved = await session.get_items()

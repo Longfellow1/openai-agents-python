@@ -557,9 +557,16 @@ class RunConfig:
     Completed tool call and output pairs are preserved on cancellation. When ``False`` (the
     default), in-flight calls without outputs are dropped before the next model turn by
     ``drop_orphan_function_calls``. Enabling this records an unknown-outcome output for each
-    started function or custom tool call that had no recorded result when cancelled, including
-    when zero sibling calls completed, so the next turn sees the interrupted call before deciding
-    whether to retry side effects.
+    started function or custom tool call that had no recorded result under a single cancellation,
+    including when zero sibling calls completed, so the next turn sees the interrupted call before
+    deciding whether to retry side effects.
+
+    This applies to tool execution on initial model responses in ``Runner.run`` and
+    ``Runner.run_streamed`` (when cancelling a ``stream_events()`` consumer directly, await
+    ``result.run_loop_task`` before inspecting the session). It does not emit unknown markers for
+    unstarted queued calls, non-cancellation exceptions, pending approval resumption turns, or
+    cancellations during post-tool async ``tool_use_behavior`` handling, and turns with output
+    guardrails plus non-``run_llm_again`` tool behaviors remain subject to deferred save behavior.
     """
 
     if TYPE_CHECKING:
