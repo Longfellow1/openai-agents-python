@@ -71,7 +71,6 @@ from ..exceptions import (
     UserError,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
-    _is_tool_local_cancellation,
     _mark_error_data_redacted,
 )
 from ..handoffs import Handoff, HandoffInputData, HandoffInputFilter, nest_handoff_history
@@ -972,6 +971,64 @@ def _completed_tool_step_items(
     ]
 
 
+_INTERRUPTED_TOOL_OUTPUT = (
+    "Tool call interrupted: the run was cancelled before this call returned a result, so "
+    "its outcome is unknown. Do not assume it failed; verify before repeating any side effect."
+)
+
+
+def _interrupted_tool_output_items(
+    agent: Any,
+    step_items: Sequence[RunItem],
+    completed_outputs: Sequence[RunItem],
+    *,
+    context_wrapper: RunContextWrapper[Any],
+) -> list[RunItem]:
+    """Synthesize unknown-outcome outputs for started calls left in flight on cancellation."""
+    settled_call_ids = {
+        extract_tool_call_id(item.raw_item)
+        for item in completed_outputs
+        if isinstance(item, ToolCallOutputItem)
+    }
+    synthetic: list[RunItem] = []
+    for item in step_items:
+        if not isinstance(item, ToolCallItem):
+            continue
+        call_id = extract_tool_call_id(item.raw_item)
+        if call_id is None or call_id in settled_call_ids:
+            continue
+        record = context_wrapper._tool_invocations.get(call_id)
+        if record is None or not record.executed:
+            continue
+        raw_item = item.raw_item
+        raw_type = get_mapping_or_attr(raw_item, "type")
+        if isinstance(raw_item, ResponseFunctionToolCall):
+            raw_output: Any = ItemHelpers.tool_call_output_item(raw_item, _INTERRUPTED_TOOL_OUTPUT)
+        elif raw_type == "function_call":
+            raw_output = {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": _INTERRUPTED_TOOL_OUTPUT,
+            }
+        elif isinstance(raw_item, ResponseCustomToolCall) or raw_type == "custom_tool_call":
+            raw_output = {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": _INTERRUPTED_TOOL_OUTPUT,
+            }
+        else:
+            continue
+        settled_call_ids.add(call_id)
+        synthetic.append(
+            ToolCallOutputItem(
+                agent=agent,
+                output=_INTERRUPTED_TOOL_OUTPUT,
+                raw_item=raw_output,
+            )
+        )
+    return synthetic
+
+
 async def execute_tools_and_side_effects(
     *,
     bindings: AgentBindings[TContext],
@@ -1067,7 +1124,7 @@ async def execute_tools_and_side_effects(
             *tool_output_guardrail_results,
         ]
 
-    def _publish_completed_tools() -> None:
+    def _publish_completed_tools(*, interrupted: bool = False) -> None:
         nonlocal accepting_outputs
         accepting_outputs = False
         # Server-managed continuation retains its separate recovery path.
@@ -1076,10 +1133,20 @@ async def execute_tools_and_side_effects(
             and not server_manages_conversation
             and not _should_defer_interrupted_session_items(public_agent, run_config)
         ):
+            outputs_for_retention = list(completed_outputs)
+            if interrupted and getattr(run_config, "persist_interrupted_tool_calls", False):
+                outputs_for_retention.extend(
+                    _interrupted_tool_output_items(
+                        public_agent,
+                        new_step_items,
+                        outputs_for_retention,
+                        context_wrapper=context_wrapper,
+                    )
+                )
             model_item_ids = {id(item) for item in new_step_items}
             retained_items = _snapshot_tool_outputs(
-                _completed_tool_step_items(pre_step_items, new_step_items, completed_outputs),
-                [item for item in completed_outputs if id(item) not in model_item_ids],
+                _completed_tool_step_items(pre_step_items, new_step_items, outputs_for_retention),
+                [item for item in outputs_for_retention if id(item) not in model_item_ids],
             )
             if retained_items:
                 on_tool_execution_error(
@@ -1118,8 +1185,8 @@ async def execute_tools_and_side_effects(
             tool_output_guardrail_results=tool_output_guardrail_results,
         )
     except (Exception, asyncio.CancelledError) as error:
-        if not isinstance(error, asyncio.CancelledError) or _is_tool_local_cancellation(error):
-            _publish_completed_tools()
+        # Publish settled outputs (and any started in-flight calls when configured) before exiting.
+        _publish_completed_tools(interrupted=isinstance(error, asyncio.CancelledError))
         raise
 
     new_step_items.extend(

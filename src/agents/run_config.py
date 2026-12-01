@@ -550,6 +550,18 @@ class RunConfig:
     be resumed.
     """
 
+    persist_interrupted_tool_calls: bool = False
+    """Whether a cancelled run persists a synthetic unknown-outcome output for started in-flight
+    tool calls whose results were not recorded before cancellation.
+
+    Completed tool call and output pairs are preserved on cancellation. When ``False`` (the
+    default), in-flight calls without outputs are dropped before the next model turn by
+    ``drop_orphan_function_calls``. Enabling this records an unknown-outcome output for each
+    started function or custom tool call that had no recorded result when cancelled, including
+    when zero sibling calls completed, so the next turn sees the interrupted call before deciding
+    whether to retry side effects.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -582,11 +594,14 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            persist_interrupted_tool_calls: bool = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
+        if not isinstance(self.persist_interrupted_tool_calls, bool):
+            raise ValueError("persist_interrupted_tool_calls must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
             raise ValueError("tool_name_collision_policy must be either 'warn' or 'error'")
         blocked_message = self.output_guardrail_blocked_message

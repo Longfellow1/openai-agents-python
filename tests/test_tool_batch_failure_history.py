@@ -800,7 +800,7 @@ async def test_nonstreamed_partial_history_waits_for_input_verdict(monkeypatch, 
         assert guardrail_exited.is_set()
         expected = (
             ["function_call:done", "function_call_output:done"]
-            if verdict in ("pass", "tool_cancel")
+            if verdict in ("pass", "cancel_at_verdict", "tool_cancel")
             else []
         )
         assert _shape(await session.get_items()) == ["user", *expected]

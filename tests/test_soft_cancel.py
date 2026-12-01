@@ -3,14 +3,16 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
-from agents import Agent, Runner, SQLiteSession
+from agents import Agent, RunConfig, Runner, SQLiteSession
 from agents.agent_output import AgentOutputSchema
+from agents.decorators import tool
+from agents.exceptions import UserError
 from agents.stream_events import StreamEvent
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, assistant_message, function_call
 
 from .test_responses import (
     get_function_tool,
@@ -709,5 +711,214 @@ async def test_soft_cancel_with_session_and_multiple_turns():
     items = await session.get_items()
     assert len(items) > 0
 
-    # Cleanup
+
+def _session_shape(items: list[Any]) -> list[str]:
+    return [
+        f"{item['type']}:{item['call_id']}"
+        if "call_id" in item
+        else str(item.get("role", item.get("type", "?")))
+        for item in items
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["task_cancel", "stream_immediate", "stream_consumer_cancel", "timeout"]
+)
+@pytest.mark.parametrize("persist_interrupted", [False, True])
+async def test_single_inflight_tool_cancel_and_timeout_persists_when_enabled(
+    mode: str,
+    persist_interrupted: bool,
+) -> None:
+    """Cover single-tool task cancel, timeout, and immediate streaming cancel (#6091)."""
+    ledger: list[str] = []
+    started = asyncio.Event()
+
+    @tool
+    async def pay_refund(order_id: str) -> str:
+        ledger.append(order_id)
+        started.set()
+        await asyncio.sleep(10)
+        return f"refunded {order_id}"
+
+    session = SQLiteSession(f"single-inflight-{mode}-{persist_interrupted}")
     await session.clear_session()
+    model = ScriptedModel(
+        [
+            [function_call("pay_refund", {"order_id": "ORD-1"}, call_id="c_single")],
+            [assistant_message("Turn 2 saw prior call.")],
+        ]
+    )
+    agent = Agent(name="RefundAgent", model=model, tools=[pay_refund])
+    run_config = RunConfig(persist_interrupted_tool_calls=persist_interrupted)
+
+    try:
+        if mode == "task_cancel":
+            task = asyncio.create_task(
+                Runner.run(agent, "Refund ORD-1", session=session, run_config=run_config)
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+        elif mode == "stream_immediate":
+            result = Runner.run_streamed(
+                agent, "Refund ORD-1", session=session, run_config=run_config
+            )
+
+            async def consume() -> None:
+                async for _event in result.stream_events():
+                    pass
+
+            consumer = asyncio.create_task(consume())
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.sleep(0)
+            result.cancel(mode="immediate")
+            await asyncio.wait_for(consumer, timeout=2)
+        elif mode == "stream_consumer_cancel":
+            result = Runner.run_streamed(
+                agent, "Refund ORD-1", session=session, run_config=run_config
+            )
+
+            async def consume_forever() -> None:
+                async for _event in result.stream_events():
+                    pass
+
+            consumer = asyncio.create_task(consume_forever())
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.sleep(0)
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, timeout=2)
+            if result.run_loop_task is not None:
+                await asyncio.gather(result.run_loop_task, return_exceptions=True)
+        else:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await Runner.run(agent, "Refund ORD-1", session=session, run_config=run_config)
+
+        assert ledger == ["ORD-1"]
+        saved = await session.get_items()
+        if persist_interrupted:
+            assert _session_shape(saved) == [
+                "user",
+                "function_call:c_single",
+                "function_call_output:c_single",
+            ]
+            assert "outcome is unknown" in str(saved[-1]["output"])
+        else:
+            assert _session_shape(saved) == ["user"]
+
+        await Runner.run(agent, "carry on", session=session, run_config=run_config)
+        turn2_input = model.calls[-1].input
+        if persist_interrupted:
+            assert _session_shape(turn2_input) == [
+                "user",
+                "function_call:c_single",
+                "function_call_output:c_single",
+                "user",
+            ]
+        else:
+            assert _session_shape(turn2_input) == ["user", "user"]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist_interrupted", [False, True])
+async def test_batch_cancel_keeps_settled_siblings_and_gates_inflight_and_queued_calls(
+    persist_interrupted: bool,
+) -> None:
+    """Verify completed siblings survive cancel and unstarted queued calls are not marked."""
+    completed = asyncio.Event()
+    inflight_started = asyncio.Event()
+    ledger: list[str] = []
+
+    @tool
+    async def pay_refund(order_id: str) -> str:
+        ledger.append(order_id)
+        if order_id == "ORD-1":
+            completed.set()
+            return "refunded ORD-1"
+        inflight_started.set()
+        await asyncio.sleep(10)
+        return f"refunded {order_id}"
+
+    session = SQLiteSession(f"batch-cancel-{persist_interrupted}")
+    await session.clear_session()
+    model = ScriptedModel(
+        [
+            [
+                function_call("pay_refund", {"order_id": "ORD-1"}, call_id="c_done"),
+                function_call("pay_refund", {"order_id": "ORD-2"}, call_id="c_inflight"),
+                function_call("pay_refund", {"order_id": "ORD-3"}, call_id="c_queued"),
+            ],
+            [assistant_message("Turn 2 complete.")],
+        ]
+    )
+    agent = Agent(name="BatchAgent", model=model, tools=[pay_refund])
+    run_config = RunConfig(
+        tool_execution={"max_function_tool_concurrency": 1},
+        persist_interrupted_tool_calls=persist_interrupted,
+    )
+
+    try:
+        task = asyncio.create_task(
+            Runner.run(agent, "Refund 3 orders", session=session, run_config=run_config)
+        )
+        await asyncio.wait_for(completed.wait(), timeout=2)
+        await asyncio.wait_for(inflight_started.wait(), timeout=2)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+
+        assert ledger == ["ORD-1", "ORD-2"]
+        saved = await session.get_items()
+        if persist_interrupted:
+            assert _session_shape(saved) == [
+                "user",
+                "function_call:c_done",
+                "function_call:c_inflight",
+                "function_call_output:c_done",
+                "function_call_output:c_inflight",
+            ]
+            assert saved[3]["output"] == "refunded ORD-1"
+            assert "outcome is unknown" in str(saved[4]["output"])
+        else:
+            assert _session_shape(saved) == [
+                "user",
+                "function_call:c_done",
+                "function_call_output:c_done",
+            ]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_persist_interrupted_tool_calls_does_not_apply_to_ordinary_exceptions() -> None:
+    """Ordinary tool exceptions must not emit cancelled unknown-outcome outputs."""
+
+    @tool(failure_error_function=None)
+    async def fail_fast() -> str:
+        raise RuntimeError("boom")
+
+    session = SQLiteSession("non-cancel-error-flag-on")
+    await session.clear_session()
+    agent = Agent(
+        name="FailAgent",
+        model=ScriptedModel([[function_call("fail_fast", {}, call_id="c_fail")]]),
+        tools=[fail_fast],
+    )
+    try:
+        with pytest.raises(UserError, match="boom"):
+            await Runner.run(
+                agent,
+                "run",
+                session=session,
+                run_config=RunConfig(persist_interrupted_tool_calls=True),
+            )
+        assert _session_shape(await session.get_items()) == ["user"]
+    finally:
+        session.close()
