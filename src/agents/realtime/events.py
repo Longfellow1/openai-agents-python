@@ -77,6 +77,9 @@ class RealtimeToolStart:
 
     type: Literal["tool_start"] = "tool_start"
 
+    call_id: str | None = None
+    """The tool call identifier."""
+
 
 @dataclass
 class RealtimeToolEnd:
@@ -98,6 +101,9 @@ class RealtimeToolEnd:
     """Common info for all events, such as the context."""
 
     type: Literal["tool_end"] = "tool_end"
+
+    call_id: str | None = None
+    """The tool call identifier."""
 
 
 @dataclass

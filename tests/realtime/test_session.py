@@ -1626,6 +1626,7 @@ class TestToolCallExecution:
         assert tool_start_event.tool == mock_function_tool
         assert tool_start_event.agent == mock_agent
         assert tool_start_event.arguments == '{"param": "value"}'
+        assert tool_start_event.call_id == "call_123"
 
         # Check tool end event
         tool_end_event = await session._event_queue.get()
@@ -1634,6 +1635,77 @@ class TestToolCallExecution:
         assert tool_end_event.output == "function_result"
         assert tool_end_event.agent == mock_agent
         assert tool_end_event.arguments == '{"param": "value"}'
+        assert tool_end_event.call_id == "call_123"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_identical_tool_calls_preserve_distinct_call_ids(
+        self, mock_model, mock_agent, mock_function_tool
+    ):
+        """Concurrent tool calls with identical arguments should preserve distinct call_ids."""
+        mock_agent.get_all_tools.return_value = [mock_function_tool]
+
+        call_a_started = asyncio.Event()
+        call_b_finished = asyncio.Event()
+
+        async def invoke_with_call_id(tool_ctx, _args):
+            if tool_ctx.tool_call_id == "call_a":
+                call_a_started.set()
+                await call_b_finished.wait()
+            else:
+                await call_a_started.wait()
+                call_b_finished.set()
+            return f"result_for_{tool_ctx.tool_call_id}"
+
+        mock_function_tool.on_invoke_tool = AsyncMock(side_effect=invoke_with_call_id)
+        session = RealtimeSession(mock_model, mock_agent, None)
+
+        await asyncio.gather(
+            session._handle_tool_call(
+                RealtimeModelToolCallEvent(
+                    name="test_function", call_id="call_a", arguments='{"param": "same"}'
+                )
+            ),
+            session._handle_tool_call(
+                RealtimeModelToolCallEvent(
+                    name="test_function", call_id="call_b", arguments='{"param": "same"}'
+                )
+            ),
+        )
+
+        events = []
+        while not session._event_queue.empty():
+            events.append(await session._event_queue.get())
+
+        start_events = [ev for ev in events if isinstance(ev, RealtimeToolStart)]
+        end_events = [ev for ev in events if isinstance(ev, RealtimeToolEnd)]
+        assert {ev.call_id for ev in start_events} == {"call_a", "call_b"}
+        assert {ev.call_id: ev.output for ev in end_events} == {
+            "call_a": "result_for_call_a",
+            "call_b": "result_for_call_b",
+        }
+
+    @pytest.mark.asyncio
+    async def test_rejected_tool_call_preserves_call_id_on_tool_end(
+        self, mock_model, mock_agent, mock_function_tool
+    ):
+        """Rejecting a pending tool call should preserve call_id on RealtimeToolEnd."""
+        mock_function_tool.needs_approval = True
+        mock_agent.get_all_tools.return_value = [mock_function_tool]
+        session = RealtimeSession(mock_model, mock_agent, None)
+
+        tool_call_event = RealtimeModelToolCallEvent(
+            name="test_function", call_id="call_reject", arguments='{"param": "value"}'
+        )
+        await session._handle_tool_call(tool_call_event)
+        await session.reject_tool_call(tool_call_event.call_id)
+
+        events = []
+        while not session._event_queue.empty():
+            events.append(await session._event_queue.get())
+
+        end_events = [ev for ev in events if isinstance(ev, RealtimeToolEnd)]
+        assert len(end_events) == 1
+        assert end_events[0].call_id == "call_reject"
 
     @pytest.mark.asyncio
     async def test_initial_settings_handoff_override_does_not_block_function_dispatch(
