@@ -77,6 +77,32 @@ class RecordingRealtimeHooks(RealtimeAgentHooks[Any]):
         self.calls.append(("on_tool_end", (agent.name, tool.name, context.tool_call_id, result)))
 
 
+def _single_tool_model(
+    tool_name: str,
+    call_id: str,
+    arguments: str,
+    *,
+    response_id: str | None = None,
+    extra_first_step_events: list[Any] | None = None,
+    end_stream: bool = False,
+) -> ScriptedRealtimeModel:
+    first_emit: list[Any] = [
+        RealtimeModelTurnStartedEvent(response_id=response_id),
+        RealtimeModelToolCallEvent(name=tool_name, call_id=call_id, arguments=arguments),
+    ]
+    if extra_first_step_events:
+        first_emit.extend(extra_first_step_events)
+    second_emit: list[Any] = [RealtimeModelTurnEndedEvent(response_id=response_id)]
+    if end_stream:
+        second_emit.append(RealtimeModelEndOfStreamEvent())
+    return ScriptedRealtimeModel(
+        steps=[
+            RealtimeStep(expect=RealtimeModelSendUserInput, emit=first_emit),
+            RealtimeStep(expect=RealtimeModelSendToolOutput, emit=second_emit),
+        ]
+    )
+
+
 @pytest.mark.asyncio
 async def test_realtime_agent_hooks_fire_for_turn_and_tool_lifecycle() -> None:
     @function_tool
@@ -90,25 +116,7 @@ async def test_realtime_agent_hooks_fire_for_turn_and_tool_lifecycle() -> None:
         tools=[ping],
         hooks=hooks,
     )
-    model = ScriptedRealtimeModel(
-        steps=[
-            RealtimeStep(
-                expect=RealtimeModelSendUserInput,
-                emit=[
-                    RealtimeModelTurnStartedEvent(),
-                    RealtimeModelToolCallEvent(
-                        name="ping",
-                        call_id="call_1",
-                        arguments='{"label":"ok"}',
-                    ),
-                ],
-            ),
-            RealtimeStep(
-                expect=RealtimeModelSendToolOutput,
-                emit=[RealtimeModelTurnEndedEvent()],
-            ),
-        ]
-    )
+    model = _single_tool_model("ping", "call_1", '{"label":"ok"}')
 
     runner = RealtimeRunner(starting_agent=agent, model=model)
     seen: set[str] = set()
@@ -199,24 +207,10 @@ async def test_realtime_agent_tool_hooks_skipped_when_approval_rejected() -> Non
         tools=[delete_item],
         hooks=hooks,
     )
-    model = ScriptedRealtimeModel(
-        steps=[
-            RealtimeStep(
-                expect=RealtimeModelSendUserInput,
-                emit=[
-                    RealtimeModelTurnStartedEvent(),
-                    RealtimeModelToolCallEvent(
-                        name="delete_item",
-                        call_id="call_reject",
-                        arguments='{"item_id":"1"}',
-                    ),
-                ],
-            ),
-            RealtimeStep(
-                expect=RealtimeModelSendToolOutput,
-                emit=[RealtimeModelTurnEndedEvent()],
-            ),
-        ]
+    model = _single_tool_model(
+        "delete_item",
+        "call_reject",
+        '{"item_id":"1"}',
     )
 
     runner = RealtimeRunner(starting_agent=agent, model=model)
@@ -258,24 +252,11 @@ async def test_realtime_agent_tool_hooks_skipped_when_input_guardrail_rejects() 
         tools=[sensitive],
         hooks=hooks,
     )
-    model = ScriptedRealtimeModel(
-        steps=[
-            RealtimeStep(
-                expect=RealtimeModelSendUserInput,
-                emit=[
-                    RealtimeModelTurnStartedEvent(response_id="resp_guard"),
-                    RealtimeModelToolCallEvent(
-                        name="sensitive",
-                        call_id="call_guard",
-                        arguments='{"value":"x"}',
-                    ),
-                ],
-            ),
-            RealtimeStep(
-                expect=RealtimeModelSendToolOutput,
-                emit=[RealtimeModelTurnEndedEvent(response_id="resp_guard")],
-            ),
-        ]
+    model = _single_tool_model(
+        "sensitive",
+        "call_guard",
+        '{"value":"x"}',
+        response_id="resp_guard",
     )
 
     runner = RealtimeRunner(starting_agent=agent, model=model)
@@ -355,45 +336,30 @@ async def test_on_tool_end_exception_does_not_strand_sent_tool_output() -> None:
 
     hooks = FailingToolEndHooks()
     agent = RealtimeAgent(name="triage", instructions="Helpful.", tools=[ping], hooks=hooks)
-    model = ScriptedRealtimeModel(
-        steps=[
-            RealtimeStep(
-                expect=RealtimeModelSendUserInput,
-                emit=[
-                    RealtimeModelTurnStartedEvent(response_id="resp_err"),
-                    RealtimeModelToolCallEvent(
-                        name="ping",
-                        call_id="call_err",
-                        arguments='{"label":"ok"}',
-                    ),
-                ],
-            ),
-            RealtimeStep(
-                expect=RealtimeModelSendToolOutput,
-                emit=[
-                    RealtimeModelTurnEndedEvent(response_id="resp_err"),
-                    RealtimeModelEndOfStreamEvent(),
-                ],
-            ),
-        ]
+    model = _single_tool_model(
+        "ping",
+        "call_err",
+        '{"label":"ok"}',
+        response_id="resp_err",
+        end_stream=True,
     )
 
     runner = RealtimeRunner(starting_agent=agent, model=model)
-    seen: list[str] = []
     captured_error: BaseException | None = None
-    pending_outputs_after: dict[str, Any] = {}
+    pending_outputs_after: dict[str, Any] | None = None
     try:
         async with await runner.run() as session:
-            await session.send_message("run ping")
-            async for event in session:
-                if event.type != "raw_model_event":
-                    seen.append(event.type)
-            for _ in range(10):
-                if session._stored_exception is not None:
-                    break
-                await asyncio.sleep(0)
-            captured_error = session._stored_exception
-            pending_outputs_after = dict(session._pending_tool_outputs)
+            try:
+                await session.send_message("run ping")
+                async for _event in session:
+                    pass
+                for _ in range(10):
+                    if session._stored_exception is not None:
+                        break
+                    await asyncio.sleep(0)
+                captured_error = session._stored_exception
+            finally:
+                pending_outputs_after = dict(session._pending_tool_outputs)
     except RuntimeError as exc:
         captured_error = exc
 
@@ -402,11 +368,92 @@ async def test_on_tool_end_exception_does_not_strand_sent_tool_output() -> None:
     assert str(captured_error) == "hook boom"
     assert tool_runs == 1
     assert any(isinstance(sent, RealtimeModelSendToolOutput) for sent in model.sent_events)
+    assert pending_outputs_after is not None
     assert pending_outputs_after == {}
     assert hooks.calls == [
         ("on_start", "triage"),
         ("on_tool_start", ("triage", "ping", "call_err", '{"label":"ok"}')),
         ("on_tool_end", ("triage", "ping", "call_err", "pong:ok")),
+        ("on_end", ("triage", None)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_on_handoff_exception_does_not_desync_server_session_update() -> None:
+    class FailingHandoffHooks(RecordingRealtimeHooks):
+        async def on_handoff(
+            self,
+            context: RunContextWrapper[Any],
+            agent: RealtimeAgent[Any],
+            source: RealtimeAgent[Any],
+        ) -> None:
+            await super().on_handoff(context, agent, source)
+            raise RuntimeError("handoff boom")
+
+    hooks_a = FailingHandoffHooks()
+    specialist = RealtimeAgent(name="specialist", instructions="Handle details.")
+    triage = RealtimeAgent(
+        name="triage",
+        instructions="Route requests.",
+        handoffs=[realtime_handoff(specialist)],
+        hooks=hooks_a,
+    )
+    model = ScriptedRealtimeModel(
+        steps=[
+            RealtimeStep(
+                expect=RealtimeModelSendUserInput,
+                emit=[
+                    RealtimeModelTurnStartedEvent(response_id="resp_ho"),
+                    RealtimeModelToolCallEvent(
+                        name="transfer_to_specialist",
+                        call_id="call_ho_err",
+                        arguments="{}",
+                    ),
+                ],
+            ),
+            RealtimeStep(expect=RealtimeModelSendSessionUpdate),
+            RealtimeStep(
+                expect=RealtimeModelSendToolOutput,
+                emit=[
+                    RealtimeModelTurnEndedEvent(response_id="resp_ho"),
+                    RealtimeModelEndOfStreamEvent(),
+                ],
+            ),
+        ]
+    )
+
+    runner = RealtimeRunner(starting_agent=triage, model=model)
+    captured_error: BaseException | None = None
+    current_agent_after: RealtimeAgent[Any] | None = None
+    pending_outputs_after: dict[str, Any] | None = None
+    try:
+        async with await runner.run() as session:
+            try:
+                await session.send_message("transfer me")
+                async for _event in session:
+                    pass
+                for _ in range(10):
+                    if session._stored_exception is not None:
+                        break
+                    await asyncio.sleep(0)
+                captured_error = session._stored_exception
+            finally:
+                current_agent_after = session._current_agent
+                pending_outputs_after = dict(session._pending_tool_outputs)
+    except RuntimeError as exc:
+        captured_error = exc
+
+    model.assert_complete()
+    assert isinstance(captured_error, RuntimeError)
+    assert str(captured_error) == "handoff boom"
+    assert current_agent_after is specialist
+    assert any(isinstance(sent, RealtimeModelSendSessionUpdate) for sent in model.sent_events)
+    assert any(isinstance(sent, RealtimeModelSendToolOutput) for sent in model.sent_events)
+    assert pending_outputs_after is not None
+    assert pending_outputs_after == {}
+    assert hooks_a.calls == [
+        ("on_start", "triage"),
+        ("on_handoff", ("triage", "specialist")),
         ("on_end", ("triage", None)),
     ]
 
@@ -424,25 +471,14 @@ async def test_async_tool_hooks_complete_across_audio_interruption() -> None:
 
     hooks = RecordingRealtimeHooks()
     agent = RealtimeAgent(name="triage", instructions="Lookup.", tools=[slow_lookup], hooks=hooks)
-    model = ScriptedRealtimeModel(
-        steps=[
-            RealtimeStep(
-                expect=RealtimeModelSendUserInput,
-                emit=[
-                    RealtimeModelTurnStartedEvent(response_id="resp_barge"),
-                    RealtimeModelToolCallEvent(
-                        name="slow_lookup",
-                        call_id="call_async",
-                        arguments='{"key":"weather"}',
-                    ),
-                    RealtimeModelAudioInterruptedEvent(item_id="item_1", content_index=0),
-                ],
-            ),
-            RealtimeStep(
-                expect=RealtimeModelSendToolOutput,
-                emit=[RealtimeModelTurnEndedEvent(response_id="resp_barge")],
-            ),
-        ]
+    model = _single_tool_model(
+        "slow_lookup",
+        "call_async",
+        '{"key":"weather"}',
+        response_id="resp_barge",
+        extra_first_step_events=[
+            RealtimeModelAudioInterruptedEvent(item_id="item_1", content_index=0)
+        ],
     )
 
     runner = RealtimeRunner(starting_agent=agent, model=model)

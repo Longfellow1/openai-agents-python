@@ -1484,12 +1484,16 @@ class RealtimeSession(RealtimeModelListener):
                 self._current_agent = result
                 self._current_dispatch_snapshot = updated_snapshot
 
+                handoff_hook_error: Exception | None = None
                 if previous_agent.hooks is not None:
-                    await previous_agent.hooks.on_handoff(
-                        self._context_wrapper,
-                        agent=self._current_agent,
-                        source=previous_agent,
-                    )
+                    try:
+                        await previous_agent.hooks.on_handoff(
+                            self._context_wrapper,
+                            agent=self._current_agent,
+                            source=previous_agent,
+                        )
+                    except Exception as exc:
+                        handoff_hook_error = exc
                     if self._closing or self._closed:
                         return
 
@@ -1515,6 +1519,8 @@ class RealtimeSession(RealtimeModelListener):
                     )
                 )
                 mark_completed = True
+                if handoff_hook_error is not None:
+                    raise handoff_hook_error
             else:
                 fallback_role = "handoff" if identity_role == "handoff" else None
                 self._bind_resolved_tool_invocation(
