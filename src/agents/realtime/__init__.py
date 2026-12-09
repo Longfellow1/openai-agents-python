@@ -34,6 +34,7 @@ from .events import (
     RealtimeToolApprovalRequired,
     RealtimeToolEnd,
     RealtimeToolStart,
+    RealtimeUnsettledToolCall,
 )
 from .handoffs import realtime_handoff
 from .items import (
@@ -143,6 +144,7 @@ __all__ = [
     "RealtimeToolApprovalRequired",
     "RealtimeToolEnd",
     "RealtimeToolStart",
+    "RealtimeUnsettledToolCall",
     # Items
     "AssistantMessageItem",
     "AssistantText",
