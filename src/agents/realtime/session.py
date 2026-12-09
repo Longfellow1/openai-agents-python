@@ -41,7 +41,7 @@ from ..logger import (
     logger,
 )
 from ..run_config import ToolErrorFormatterArgs
-from ..run_context import RunContextWrapper, TContext
+from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE, FunctionTool, Tool, invoke_function_tool
 from ..tool_context import ToolContext
 from ..tool_guardrails import ToolInputGuardrailData, ToolOutputGuardrailData
@@ -679,6 +679,11 @@ class RealtimeSession(RealtimeModelListener):
                 self._active_output_response_generation = self._latest_output_response_generation
                 self._active_output_response_id = event.response_id
                 self._active_output_response_agent = self._current_agent
+            if self._current_agent.hooks is not None:
+                await self._current_agent.hooks.on_start(
+                    self._build_agent_hook_context(),
+                    self._current_agent,
+                )
             await self._put_event(
                 RealtimeAgentStartEvent(
                     agent=self._current_agent,
@@ -720,12 +725,24 @@ class RealtimeSession(RealtimeModelListener):
                 self._active_output_response_id = None
                 self._active_output_response_agent = None
 
+                end_hook_error: Exception | None = None
+                if ended_agent.hooks is not None:
+                    try:
+                        await ended_agent.hooks.on_end(
+                            self._build_agent_hook_context(),
+                            ended_agent,
+                            None,
+                        )
+                    except Exception as exc:
+                        end_hook_error = exc
                 await self._put_event(
                     RealtimeAgentEndEvent(
                         agent=ended_agent,
                         info=self._event_info,
                     )
                 )
+                if end_hook_error is not None:
+                    raise end_hook_error
         elif event.type == "exception":
             # Store the exception to be raised in __aiter__
             self._stored_exception = event.exception
@@ -735,6 +752,16 @@ class RealtimeSession(RealtimeModelListener):
             pass
         else:
             assert_never(event)
+
+    def _build_agent_hook_context(self) -> AgentHookContext[Any]:
+        hook_context = AgentHookContext(
+            context=self._context_wrapper.context,
+            usage=self._context_wrapper.usage,
+            turn_input=self._context_wrapper.turn_input,
+            tool_input=self._context_wrapper.tool_input,
+        )
+        self._context_wrapper._share_tool_state_with(hook_context)
+        return hook_context
 
     async def _put_event(self, event: RealtimeSessionEvent) -> bool:
         """Put an event into the queue."""
@@ -1367,6 +1394,11 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
 
+                if agent.hooks is not None:
+                    await agent.hooks.on_tool_start(tool_context, agent, func_tool)
+                    if self._closing or self._closed:
+                        return
+
                 result = await invoke_function_tool(
                     function_tool=func_tool,
                     context=tool_context,
@@ -1384,6 +1416,15 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
 
+                tool_end_hook_error: Exception | None = None
+                if agent.hooks is not None:
+                    try:
+                        await agent.hooks.on_tool_end(tool_context, agent, func_tool, result)
+                    except Exception as exc:
+                        tool_end_hook_error = exc
+                    if self._closing or self._closed:
+                        return
+
                 await self._send_tool_output_completion(
                     _PendingToolOutput(
                         tool_call=event,
@@ -1400,6 +1441,8 @@ class RealtimeSession(RealtimeModelListener):
                     )
                 )
                 mark_completed = True
+                if tool_end_hook_error is not None:
+                    raise tool_end_hook_error
             elif event.name in handoff_map:
                 handoff = handoff_map[event.name]
                 self._bind_resolved_tool_invocation(
@@ -1447,6 +1490,19 @@ class RealtimeSession(RealtimeModelListener):
                 self._current_agent = result
                 self._current_dispatch_snapshot = updated_snapshot
 
+                handoff_hook_error: Exception | None = None
+                if previous_agent.hooks is not None:
+                    try:
+                        await previous_agent.hooks.on_handoff(
+                            self._context_wrapper,
+                            agent=self._current_agent,
+                            source=previous_agent,
+                        )
+                    except Exception as exc:
+                        handoff_hook_error = exc
+                    if self._closing or self._closed:
+                        return
+
                 # Send handoff event
                 await self._put_event(
                     RealtimeHandoffEvent(
@@ -1469,6 +1525,8 @@ class RealtimeSession(RealtimeModelListener):
                     )
                 )
                 mark_completed = True
+                if handoff_hook_error is not None:
+                    raise handoff_hook_error
             else:
                 fallback_role = "handoff" if identity_role == "handoff" else None
                 self._bind_resolved_tool_invocation(

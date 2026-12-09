@@ -67,6 +67,7 @@ class RecordingRealtimeModel(ScriptedRealtimeModel):
 def mock_agent():
     agent = Mock(spec=RealtimeAgent)
     agent.name = "test_agent"
+    agent.hooks = None
     agent.get_all_tools = AsyncMock(return_value=[])
 
     type(agent).handoffs = PropertyMock(return_value=[])
