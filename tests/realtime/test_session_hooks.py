@@ -500,3 +500,110 @@ async def test_async_tool_hooks_complete_across_audio_interruption() -> None:
         ("on_tool_end", ("triage", "slow_lookup", "call_async", "found:weather")),
         ("on_end", ("triage", None)),
     ]
+
+
+@pytest.mark.asyncio
+async def test_on_tool_start_exception_skips_tool_and_surfaces_error() -> None:
+    tool_runs = 0
+
+    @function_tool
+    def ping(label: str) -> str:
+        nonlocal tool_runs
+        tool_runs += 1
+        return f"pong:{label}"
+
+    class FailingToolStartHooks(RecordingRealtimeHooks):
+        async def on_tool_start(
+            self, context: RunContextWrapper[Any], agent: RealtimeAgent[Any], tool: Tool
+        ) -> None:
+            await super().on_tool_start(context, agent, tool)
+            raise RuntimeError("start boom")
+
+    hooks = FailingToolStartHooks()
+    agent = RealtimeAgent(name="triage", instructions="Helpful.", tools=[ping], hooks=hooks)
+    model = ScriptedRealtimeModel(
+        steps=[
+            RealtimeStep(
+                expect=RealtimeModelSendUserInput,
+                emit=[
+                    RealtimeModelTurnStartedEvent(response_id="resp_start_err"),
+                    RealtimeModelToolCallEvent(
+                        name="ping",
+                        call_id="call_start_err",
+                        arguments='{"label":"ok"}',
+                    ),
+                    RealtimeModelTurnEndedEvent(response_id="resp_start_err"),
+                    RealtimeModelEndOfStreamEvent(),
+                ],
+            ),
+        ]
+    )
+
+    runner = RealtimeRunner(starting_agent=agent, model=model)
+    captured_error: BaseException | None = None
+    try:
+        async with await runner.run() as session:
+            await session.send_message("run ping")
+            async for _event in session:
+                pass
+            for _ in range(10):
+                if session._stored_exception is not None:
+                    break
+                await asyncio.sleep(0)
+            captured_error = session._stored_exception
+    except RuntimeError as exc:
+        captured_error = exc
+
+    model.assert_complete()
+    assert isinstance(captured_error, RuntimeError)
+    assert str(captured_error) == "start boom"
+    assert tool_runs == 0
+    assert not any(isinstance(sent, RealtimeModelSendToolOutput) for sent in model.sent_events)
+    assert ("on_start", "triage") in hooks.calls
+    assert ("on_tool_start", ("triage", "ping", "call_start_err", '{"label":"ok"}')) in hooks.calls
+    assert ("on_end", ("triage", None)) in hooks.calls
+    assert all(name != "on_tool_end" for name, _ in hooks.calls)
+
+
+@pytest.mark.asyncio
+async def test_on_end_exception_still_emits_agent_end_event() -> None:
+    class FailingEndHooks(RecordingRealtimeHooks):
+        async def on_end(
+            self, context: AgentHookContext[Any], agent: RealtimeAgent[Any], output: Any
+        ) -> None:
+            await super().on_end(context, agent, output)
+            raise RuntimeError("end boom")
+
+    hooks = FailingEndHooks()
+    agent = RealtimeAgent(name="triage", instructions="Helpful.", hooks=hooks)
+    model = ScriptedRealtimeModel(
+        steps=[
+            RealtimeStep(
+                expect=RealtimeModelSendUserInput,
+                emit=[
+                    RealtimeModelTurnStartedEvent(response_id="resp_end_err"),
+                    RealtimeModelTurnEndedEvent(response_id="resp_end_err"),
+                ],
+            ),
+        ]
+    )
+
+    runner = RealtimeRunner(starting_agent=agent, model=model)
+    seen: list[str] = []
+    with pytest.raises(RuntimeError, match="end boom"):
+        async with await runner.run() as session:
+            try:
+                await session.send_message("hi")
+            finally:
+                while not session._event_queue.empty():
+                    event = session._event_queue.get_nowait()
+                    event_type = getattr(event, "type", None)
+                    if isinstance(event_type, str) and event_type != "raw_model_event":
+                        seen.append(event_type)
+
+    model.assert_complete()
+    assert "agent_end" in seen
+    assert hooks.calls == [
+        ("on_start", "triage"),
+        ("on_end", ("triage", None)),
+    ]

@@ -725,18 +725,24 @@ class RealtimeSession(RealtimeModelListener):
                 self._active_output_response_id = None
                 self._active_output_response_agent = None
 
+                end_hook_error: Exception | None = None
                 if ended_agent.hooks is not None:
-                    await ended_agent.hooks.on_end(
-                        self._build_agent_hook_context(),
-                        ended_agent,
-                        None,
-                    )
+                    try:
+                        await ended_agent.hooks.on_end(
+                            self._build_agent_hook_context(),
+                            ended_agent,
+                            None,
+                        )
+                    except Exception as exc:
+                        end_hook_error = exc
                 await self._put_event(
                     RealtimeAgentEndEvent(
                         agent=ended_agent,
                         info=self._event_info,
                     )
                 )
+                if end_hook_error is not None:
+                    raise end_hook_error
         elif event.type == "exception":
             # Store the exception to be raised in __aiter__
             self._stored_exception = event.exception
